@@ -103,6 +103,21 @@ struct State {
     bool hold_timed_out = false;
     std::chrono::steady_clock::time_point hold_start{};
     bool holding = false;
+
+    // When set, a write's local completion is kept back (its data and remote completion are
+    // delivered) until mock_loopback_release_held(), so the transfer stays in flight.
+    bool hold_completions = false;
+    std::deque<std::pair<fid_cq *, CqEntry>> held_completions;
+    // The fail_post_index-th write with remote CQ data posted since the last
+    // mock_loopback_fail_post() (0-based) is refused synchronously with -FI_EIO and leaves no
+    // completion. -1 disables it. writes_accepted counts the writes that were not refused.
+    long fail_post_index = -1;
+    long posts_seen = 0;
+    long writes_accepted = 0;
+    // fi_senddata of a NOTIFICATION message returns -FI_EAGAIN until this time.
+    std::chrono::steady_clock::time_point notif_eagain_until{};
+    // When set, fi_senddata of a HANDSHAKE message completes on the sender but is never delivered.
+    bool drop_handshakes = false;
 };
 
 static State &
@@ -303,6 +318,11 @@ epSenddata(struct fid_ep *ep,
     State &s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
 
+    if (NIXL_GET_MSG_TYPE_FROM_IMM(data) == NIXL_LIBFABRIC_MSG_NOTIFICTION &&
+        std::chrono::steady_clock::now() < s.notif_eagain_until) {
+        return -FI_EAGAIN;
+    }
+
     if (s.hold_notification && NIXL_GET_MSG_TYPE_FROM_IMM(data) == NIXL_LIBFABRIC_MSG_NOTIFICTION) {
         const auto now = std::chrono::steady_clock::now();
         if (!s.holding) {
@@ -324,6 +344,14 @@ epSenddata(struct fid_ep *ep,
     Ep *dst = findEpByAddr(s, dest_addr);
     if (!dst || !dst->cq || !src.cq) {
         return -FI_EINVAL;
+    }
+    if (s.drop_handshakes && NIXL_GET_MSG_TYPE_FROM_IMM(data) == NIXL_LIBFABRIC_MSG_HANDSHAKE) {
+        CqEntry tx;
+        tx.entry.op_context = context;
+        tx.entry.flags = FI_MSG | FI_SEND;
+        tx.entry.len = len;
+        push(s, src.cq, tx);
+        return 0; // sent, but lost on the way
     }
     if (dst->recvs.empty()) {
         return -FI_EAGAIN; // receiver not ready, the caller retries like on RNR
@@ -365,10 +393,15 @@ epWritemsg(struct fid_ep *ep, const struct fi_msg_rma *msg, uint64_t flags) {
     const size_t len = msg->msg_iov[0].iov_len;
     const bool remote_cq_data = flags & FI_REMOTE_CQ_DATA;
 
+    if (remote_cq_data && s.fail_post_index >= 0 && s.posts_seen++ == s.fail_post_index) {
+        return -FI_EIO; // refused at post time: no data, no completion
+    }
+
     bool fail = false;
     if (remote_cq_data) {
         fail = (s.writes_seen == s.fail_write_index);
         ++s.writes_seen;
+        ++s.writes_accepted;
     }
 
     CqEntry local;
@@ -395,6 +428,10 @@ epWritemsg(struct fid_ep *ep, const struct fi_msg_rma *msg, uint64_t flags) {
         remote.entry.data = msg->data;
         remote.src_addr = addrOfName(src.name);
         push(s, dst->cq, remote);
+    }
+    if (s.hold_completions) {
+        s.held_completions.emplace_back(src.cq, local);
+        return 0;
     }
     push(s, src.cq, local);
     return 0;
@@ -461,6 +498,70 @@ mock_loopback_settled() {
     auto &s = mock_loopback::state();
     std::lock_guard<std::mutex> lock(s.mutex);
     return mock_loopback::allCqsSettled(s);
+}
+
+// Keep back the local completion of every write posted from now on, until
+// mock_loopback_release_held().
+[[maybe_unused]] static void
+mock_loopback_hold_completions() {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.hold_completions = true;
+}
+
+[[maybe_unused]] static size_t
+mock_loopback_held_count() {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return s.held_completions.size();
+}
+
+// Queue every held completion on its CQ and stop holding. Returns how many were held.
+[[maybe_unused]] static size_t
+mock_loopback_release_held() {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    const size_t n = s.held_completions.size();
+    for (auto &[cq, entry] : s.held_completions) {
+        mock_loopback::push(s, cq, entry);
+    }
+    s.held_completions.clear();
+    s.hold_completions = false;
+    return n;
+}
+
+// Refuse the k-th write with remote CQ data from now on (0-based) at post time; -1 for none.
+// Also clears writes_accepted.
+[[maybe_unused]] static void
+mock_loopback_fail_post(long index) {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.fail_post_index = index;
+    s.posts_seen = 0;
+    s.writes_accepted = 0;
+}
+
+[[maybe_unused]] static long
+mock_loopback_writes_accepted() {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return s.writes_accepted;
+}
+
+// Answer every NOTIFICATION send with -FI_EAGAIN for the next `ms` milliseconds.
+[[maybe_unused]] static void
+mock_loopback_notif_eagain_for(std::chrono::milliseconds ms) {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.notif_eagain_until = std::chrono::steady_clock::now() + ms;
+}
+
+// Lose (complete without delivering) every HANDSHAKE message sent while set.
+[[maybe_unused]] static void
+mock_loopback_drop_handshakes(bool drop) {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.drop_handshakes = drop;
 }
 
 #endif // NIXL_TEST_UNIT_UTILS_LIBFABRIC_LIBFABRIC_MOCK_LOOPBACK_H

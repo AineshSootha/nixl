@@ -26,6 +26,8 @@
 #include <cuda_runtime.h>
 #endif
 
+#include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
 #include <stack>
@@ -1313,9 +1315,15 @@ nixlLibfabricRail::postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLi
                << " XFER_ID=" << NIXL_GET_XFER_ID_FROM_IMM(immediate_data)
                << " dest_addr=" << dest_addr << std::dec << " context=" << &req->ctx;
 
-    // Retry indefinitely until senddata succeeds or fails for all providers
+    // Retry FI_EAGAIN until senddata succeeds, fails, or the optional retry bound expires
     int ret = -FI_EAGAIN;
     int attempt = 0;
+    const bool eagain_bounded = send_eagain_timeout_ms_ > 0;
+    std::chrono::steady_clock::time_point eagain_deadline{};
+    if (eagain_bounded) {
+        eagain_deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(send_eagain_timeout_ms_);
+    }
 
     while (true) {
         // Libfabric fi_senddata call
@@ -1339,8 +1347,15 @@ nixlLibfabricRail::postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLi
         }
 
         if (ret == -FI_EAGAIN) {
-            // Resource temporarily unavailable - retry indefinitely for all providers
+            // Resource temporarily unavailable - retry, up to the configured bound
             attempt++;
+
+            if (eagain_bounded && std::chrono::steady_clock::now() >= eagain_deadline) {
+                NIXL_ERROR << "fi_senddata still FI_EAGAIN on rail " << rail_id << " after "
+                           << attempt << " attempts and " << send_eagain_timeout_ms_
+                           << " ms; giving up (dest_addr=" << dest_addr << ")";
+                return NIXL_ERR_BACKEND;
+            }
 
             // Log every N attempts to avoid log spam
             if (attempt % NIXL_LIBFABRIC_LOG_INTERVAL_ATTEMPTS == 0) {

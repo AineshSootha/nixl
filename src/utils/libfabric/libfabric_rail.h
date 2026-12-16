@@ -583,6 +583,12 @@ public:
     void
     setProgressThreadEnabled(bool enabled);
 
+    /** Bound FI_EAGAIN retries in postSend(); 0 retries forever. */
+    void
+    setSendEagainTimeoutMs(size_t timeout_ms) {
+        send_eagain_timeout_ms_ = timeout_ms;
+    }
+
     /** Check if progress thread is enabled for this rail */
     bool
     isProgressThreadEnabled() const {
@@ -701,6 +707,9 @@ private:
 
     // Whether a progress thread is handling CQ draining
     bool progress_thread_enabled_ = false;
+
+    // postSend() FI_EAGAIN retry bound in ms; 0 = unbounded
+    size_t send_eagain_timeout_ms_ = NIXL_LIBFABRIC_DEFAULT_SEND_EAGAIN_TIMEOUT_MS;
 
     // Live VRAM registrations on this rail per CUDA device (see addVramDevice()). Written on the
     // registration path under vram_devices_mutex_; the progress path only reads vram_device_id_,

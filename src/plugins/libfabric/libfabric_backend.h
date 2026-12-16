@@ -201,6 +201,9 @@ private:
     // Descriptor-posting thread pool configuration
     size_t post_thread_count_;
     size_t post_split_batch_size_;
+
+    // Seconds to wait for the peer's inbound handshake before failing the connect
+    size_t handshake_timeout_s_ = NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_S;
     std::unique_ptr<nixlLibfabricPostThreadPool> post_thread_pool_;
 
     mutable size_t total_transfer_size_;

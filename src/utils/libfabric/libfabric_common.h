@@ -55,8 +55,20 @@
 // Retry configuration constants
 #define NIXL_LIBFABRIC_LOG_INTERVAL_ATTEMPTS 100 // Log every N attempts to avoid spam
 
-// Handshake timeout (seconds) for waiting on peer's inbound handshake
+// Handshake timeout (seconds) for waiting on peer's inbound handshake. Default; override with the
+// custom param "handshake_timeout_s" or env NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_S.
 #define NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_S 60
+#define NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_PARAM "handshake_timeout_s"
+// Largest accepted handshake_timeout_s (24 h); larger values fall back to the default.
+#define NIXL_LIBFABRIC_MAX_HANDSHAKE_TIMEOUT_S (24 * 3600)
+
+// Bound (ms) on fi_senddata FI_EAGAIN retries for control messages. 0 = retry forever (default).
+// Override with the custom param "send_eagain_timeout_ms" or env
+// NIXL_LIBFABRIC_SEND_EAGAIN_TIMEOUT_MS.
+#define NIXL_LIBFABRIC_DEFAULT_SEND_EAGAIN_TIMEOUT_MS 0
+#define NIXL_LIBFABRIC_SEND_EAGAIN_TIMEOUT_PARAM "send_eagain_timeout_ms"
+// Largest accepted send_eagain_timeout_ms (1 h); larger values fall back to the default.
+#define NIXL_LIBFABRIC_MAX_SEND_EAGAIN_TIMEOUT_MS (3600 * 1000)
 
 // Handshake SerDes tag names
 constexpr const char *NIXL_HANDSHAKE_TAG_VER = "ver";

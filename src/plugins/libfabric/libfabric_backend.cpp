@@ -529,6 +529,34 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
 #endif
 
     initPostThreadPool();
+
+    // Failure bounds for control-message sends and the connect handshake. Defaults keep
+    // upstream behaviour (unbounded send retry, 60 s handshake). Out-of-range values fall back to
+    // the default, so the deadline arithmetic below cannot overflow.
+    size_t send_eagain_timeout_ms = NIXL_LIBFABRIC_DEFAULT_SEND_EAGAIN_TIMEOUT_MS;
+    LibfabricUtils::getCustomIntParam(
+        getCustomParams(), NIXL_LIBFABRIC_SEND_EAGAIN_TIMEOUT_PARAM, send_eagain_timeout_ms);
+    if (send_eagain_timeout_ms > NIXL_LIBFABRIC_MAX_SEND_EAGAIN_TIMEOUT_MS) {
+        NIXL_WARN << NIXL_LIBFABRIC_SEND_EAGAIN_TIMEOUT_PARAM << "=" << send_eagain_timeout_ms
+                  << " exceeds " << NIXL_LIBFABRIC_MAX_SEND_EAGAIN_TIMEOUT_MS << ", using "
+                  << NIXL_LIBFABRIC_DEFAULT_SEND_EAGAIN_TIMEOUT_MS;
+        send_eagain_timeout_ms = NIXL_LIBFABRIC_DEFAULT_SEND_EAGAIN_TIMEOUT_MS;
+    }
+    for (size_t i = 0; i < rail_manager_.getNumRails(); ++i) {
+        rail_manager_.getRail(i).setSendEagainTimeoutMs(send_eagain_timeout_ms);
+    }
+    LibfabricUtils::getCustomIntParam(
+        getCustomParams(), NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_PARAM, handshake_timeout_s_);
+    if (handshake_timeout_s_ == 0 ||
+        handshake_timeout_s_ > NIXL_LIBFABRIC_MAX_HANDSHAKE_TIMEOUT_S) {
+        NIXL_WARN << NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_PARAM << "=" << handshake_timeout_s_
+                  << " is out of range [1, " << NIXL_LIBFABRIC_MAX_HANDSHAKE_TIMEOUT_S
+                  << "], using " << NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_S;
+        handshake_timeout_s_ = NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_S;
+    }
+    NIXL_INFO << "Failure bounds: send_eagain_timeout_ms=" << send_eagain_timeout_ms
+              << (send_eagain_timeout_ms == 0 ? " (unbounded)" : "")
+              << " handshake_timeout_s=" << handshake_timeout_s_;
     // Initialize Rail Manager which will discover the topology and create all rails.
     try {
         NIXL_INFO << "Rail Manager created with " << rail_manager_.getNumRails() << " rails";
@@ -932,7 +960,7 @@ nixlLibfabricEngine::establishConnection(const std::string &remote_agent) const 
 
         using namespace std::chrono_literals;
         const auto deadline = std::chrono::steady_clock::now() +
-            std::chrono::seconds(NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_S);
+            std::chrono::seconds(handshake_timeout_s_);
 
         auto handshake_done = [&] {
             return conn->handshake_received_.load(std::memory_order_acquire) ||
@@ -970,7 +998,7 @@ nixlLibfabricEngine::establishConnection(const std::string &remote_agent) const 
         }
         if (!conn->handshake_received_.load(std::memory_order_acquire)) {
             NIXL_ERROR << "Handshake from peer '" << remote_agent << "' not received after "
-                       << NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_S
+                       << handshake_timeout_s_
                        << "s; connection cannot be established. The peer may be unreachable, "
                           "or speak a different libfabric-plugin protocol version (we speak "
                        << NIXL_LIBFABRIC_PROTO_VERSION << "); check the peer's log.";
@@ -1554,12 +1582,14 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
         auto *remote_md = static_cast<nixlLibfabricPublicMetadata *>(remote[desc_idx].metadataP);
         if (!local_md || !remote_md || !remote_md->conn_) {
             NIXL_ERROR << "Invalid metadata pointers for descriptor " << desc_idx;
+            backend_handle->adjust_total_submitted_requests(0);
             return NIXL_ERR_INVALID_PARAM;
         }
 
         // Validate connection for this descriptor
         if (remote_md->conn_ != conn) {
             NIXL_ERROR << "Connection mismatch for descriptor " << desc_idx;
+            backend_handle->adjust_total_submitted_requests(0);
             return NIXL_ERR_MISMATCH;
         }
     }
@@ -1581,6 +1611,8 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
                                                    /*allow_fi_more=*/true,
                                                    total_submitted);
         if (status != NIXL_SUCCESS) {
+            // Requests posted before the failure still complete; track only those.
+            backend_handle->adjust_total_submitted_requests(total_submitted);
             return status;
         }
     } else {
@@ -1627,9 +1659,9 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
 
                     if (status != NIXL_SUCCESS) {
                         storeFirstError(first_status, status);
-                    } else {
-                        parallel_total_submitted.fetch_add(chunk_submitted);
                     }
+                    // A failed chunk still reports the requests it posted before failing.
+                    parallel_total_submitted.fetch_add(chunk_submitted);
 
                     {
                         const std::lock_guard<std::mutex> lock(done_mutex);
@@ -1648,6 +1680,7 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
             done_cv.wait(lock, [&remaining, num_chunks, submitted_chunks]() {
                 return remaining == num_chunks - submitted_chunks;
             });
+            backend_handle->adjust_total_submitted_requests(parallel_total_submitted.load());
             return NIXL_ERR_BACKEND;
         }
 
@@ -1658,6 +1691,7 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
 
         nixl_status_t status = static_cast<nixl_status_t>(first_status.load());
         if (status != NIXL_SUCCESS) {
+            backend_handle->adjust_total_submitted_requests(parallel_total_submitted.load());
             return status;
         }
 
@@ -1768,7 +1802,18 @@ nixlLibfabricEngine::releaseReqH(nixlBackendReqH *handle) const {
         return NIXL_SUCCESS;
     }
 
-    delete static_cast<nixlLibfabricBackendH *>(handle);
+    auto *backend_handle = static_cast<nixlLibfabricBackendH *>(handle);
+    // Posted requests hold a completion callback that writes into this handle. Freeing it before
+    // they complete is a use-after-free, so defer; the core reports NIXL_ERR_REPOST_ACTIVE and the
+    // caller keeps the handle and retries. NIXL_IN_PROG keeps the core's retry log at debug level.
+    if (!backend_handle->is_completed()) {
+        NIXL_DEBUG << "releaseReqH deferred: " << backend_handle->get_completed_requests_count()
+                   << "/" << backend_handle->get_submitted_requests_count()
+                   << " requests completed, xfer_id=" << backend_handle->post_xfer_id;
+        return NIXL_IN_PROG;
+    }
+
+    delete backend_handle;
     NIXL_DEBUG << "releaseReqH completed successfully";
     return NIXL_SUCCESS;
 }
